@@ -469,18 +469,16 @@ public class DefaultDocumentsService implements DocumentsService {
         return promise.future();
     }
 
-    /**
-     * path here is always the full WebDAV href as returned by listTrash/parseTrashEntries (e.g.
-     * "/remote.php/dav/trashbin/1/trash/file.txt.d200"), already rooted at the server — NOT a name
-     * relative to the user's trashbin. Prepending webdavEndpoint/TRASHBIN/userId again (as this used to
-     * do) built a doubled, malformed URL that 404'd silently: deleteDocumentPermanently's purge call
-     * (used right after a Nextcloud -> workspace move) would fail without surfacing an error, leaving the
-     * moved file's trash entry behind even though the move itself had already succeeded.
-     */
+    /** path is either the full WebDAV href (internal purge) or relative to the user's trashbin (front: "/trash/<file>.d<ts>"). */
     private Future<Void> deleteDocumentsFromTrashbin(String host, TokenProvider userSession, String path) {
         Promise<Void> promise = Promise.promise();
         final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
-        authenticate(this.client.deleteAbs(nextcloudConfig.host() + path), userSession)
+        final String trashbinRoot = nextcloudConfig.webdavEndpoint().replace(Field.FILES, "") + Field.TRASHBIN + "/" + userSession.userId();
+        String relativePath = path.startsWith(trashbinRoot) ? path.substring(trashbinRoot.length()) : path;
+        if (!relativePath.startsWith("/")) {
+            relativePath = "/" + relativePath;
+        }
+        authenticate(this.client.deleteAbs(nextcloudConfig.host() + trashbinRoot + relativePath), userSession)
                 .send(responseAsync -> onDeleteDocumentHandler(responseAsync, promise));
         return promise.future();
     }
