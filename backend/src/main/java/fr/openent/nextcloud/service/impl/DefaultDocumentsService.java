@@ -13,7 +13,6 @@ import fr.openent.nextcloud.model.UserNextcloud.TokenProvider;
 import fr.openent.nextcloud.service.DocumentsService;
 import fr.openent.nextcloud.service.ServiceFactory;
 
-import fr.wseduc.webutils.http.Renders;
 import io.vertx.core.*;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.eventbus.EventBus;
@@ -50,14 +49,12 @@ import java.util.zip.ZipOutputStream;
 public class DefaultDocumentsService implements DocumentsService {
     private static final Logger log = LoggerFactory.getLogger(DefaultDocumentsService.class);
     private final WebClient client;
-    private final Map<String, NextcloudConfig> nextcloudConfigMapByHost;
     private final Storage storage;
     private final WorkspaceHelper workspaceHelper;
     private final EventBus eventBus;
 
     public DefaultDocumentsService(ServiceFactory serviceFactory) {
         this.client = serviceFactory.webClient();
-        this.nextcloudConfigMapByHost = serviceFactory.nextcloudConfigMapByHost();
         this.storage = serviceFactory.storage();
         this.workspaceHelper = serviceFactory.workspaceHelper();
         this.eventBus = serviceFactory.eventBus();
@@ -66,23 +63,24 @@ public class DefaultDocumentsService implements DocumentsService {
     /**
      * List files/folder
      *
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession   User Session
      * @param path   path of nextcloud's user
      * @return Future Instance of User from Nextcloud {@link JsonArray}
      */
     @Override
-    public Future<JsonArray> listFiles(String host, UserNextcloud.TokenProvider userSession, String path) {
+    public Future<JsonArray> listFiles(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path) {
         Promise<JsonArray> promise = Promise.promise();
-        parameterizedListFiles(host, userSession, path, responseAsync -> proceedListFiles(responseAsync, promise));
+        final String filesRoot = WebdavPathHelper.filesRoot(provider, userSession.webdavUserId());
+        parameterizedListFiles(provider, userSession, path, responseAsync -> proceedListFiles(filesRoot, responseAsync, promise));
         return promise.future();
     }
 
     @Override
-    public void parameterizedListFiles(String host, UserNextcloud.TokenProvider userSession, String path, Handler<AsyncResult<HttpResponse<String>>> handler) {
-        final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
+    public void parameterizedListFiles(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path, Handler<AsyncResult<HttpResponse<String>>> handler) {
+        final NextcloudConfig nextcloudConfig = provider;
         HttpRequest<Buffer> request = this.client.requestAbs(HttpMethod.PROPFIND, nextcloudConfig.host() +
-                nextcloudConfig.webdavEndpoint() + "/" + userSession.userId() + (path != null ? "/" + StringHelper.encodeUrlForNc(path) : "" ));
+                nextcloudConfig.webdavEndpoint() + "/" + userSession.webdavUserId() + (path != null ? "/" + StringHelper.encodeUrlForNc(path) : "" ));
 
         authenticate(request, userSession)
                 .as(BodyCodec.string(StandardCharsets.UTF_8.toString()))
@@ -112,10 +110,11 @@ public class DefaultDocumentsService implements DocumentsService {
     /**
      * Proceed async event after HTTP PROPFIND (fetching files/folder) API endpoint has been sent
      *
+     * @param   filesRoot       WebDAV root of the user's files, removed from the documents paths
      * @param   responseAsync   HttpResponse of string depending on its state {@link AsyncResult}
      * @param   promise         Promise that could be completed or fail sending {@link JsonArray}
      */
-    private void proceedListFiles(AsyncResult<HttpResponse<String>> responseAsync, Promise<JsonArray> promise) {
+    private void proceedListFiles(String filesRoot, AsyncResult<HttpResponse<String>> responseAsync, Promise<JsonArray> promise) {
         if (responseAsync.failed()) {
             String messageToFormat = "[Nextcloud@%s::listFiles] An error has occurred during fetching endpoint : %s";
             PromiseHelper.reject(log, messageToFormat, this.getClass().getSimpleName(), responseAsync, promise);
@@ -128,7 +127,9 @@ public class DefaultDocumentsService implements DocumentsService {
                 JsonObject results = XMLHelper.toJsonObject(response.body());
                 JsonArray responses = getResultMultiStatus(results);
                 List<Document> documents = DocumentHelper.documents(responses);
-                promise.complete(new JsonArray(DocumentHelper.toListJsonObject(documents).toString()));
+                JsonArray result = new JsonArray(DocumentHelper.toListJsonObject(documents).toString());
+                relativizePaths(result, filesRoot);
+                promise.complete(result);
             } else {
                 String messageToFormat = "[Nextcloud@%s::listFiles] Response status is not a HTTP 207 : %s : %s";
                 HttpResponseHelper.reject(log, messageToFormat, this.getClass().getSimpleName(), response, promise);
@@ -138,16 +139,16 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Create a nextcloud folder
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession   The user session
      * @param path          The path on the new folder on the nextcloud server
      * @return              Promise with status of the creation
      */
-    private Future<JsonObject> createFolder(String host, UserNextcloud.TokenProvider userSession, String path) {
+    private Future<JsonObject> createFolder(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path) {
         Promise<JsonObject> promise = Promise.promise();
-        final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
+        final NextcloudConfig nextcloudConfig = provider;
         authenticate(this.client.requestAbs(HttpMethod.MKCOL, nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" +
-                userSession.userId() + (path != null ? "/" + path : "" )), userSession)
+                userSession.webdavUserId() + (path != null ? "/" + path : "" )), userSession)
                 .send(responseAsync -> {
                     if (responseAsync.result().statusCode() != 201) {
                         String messageToFormat = "[Nextcloud@%s::createFolder] Response status is not a HTTP 201 : %s : %s";
@@ -189,11 +190,11 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     @Override
-    public Future<HttpResponse<Buffer>> getFile(String host, UserNextcloud.TokenProvider userSession, String path) {
+    public Future<HttpResponse<Buffer>> getFile(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path) {
         Promise<HttpResponse<Buffer>> promise = Promise.promise();
-        final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
+        final NextcloudConfig nextcloudConfig = provider;
         authenticate(this.client.getAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" +
-                        userSession.userId() + (path != null ? "/" + path : "" )), userSession)
+                        userSession.webdavUserId() + (path != null ? "/" + path : "" )), userSession)
                 .send(responseAsync -> proceedGetDocument(responseAsync, promise));
         return promise.future();
     }
@@ -220,14 +221,14 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     @Override
-    public Future<Buffer> getFiles(String host, UserNextcloud.TokenProvider userSession, String path, List<String> files) {
+    public Future<Buffer> getFiles(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path, List<String> files) {
         Promise<Buffer> promise = Promise.promise();
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         ZipOutputStream zos = new ZipOutputStream(baos);
         Future<Void> current = Future.succeededFuture();
         for (String file : files) {
             String filePath = (path != null && !path.isEmpty() ? path + "/" : "") + file;
-            current = current.compose(v -> addToZip(host, userSession, filePath, file, zos));
+            current = current.compose(v -> addToZip(provider, userSession, filePath, file, zos));
         }
         current
                 .onSuccess(v -> completeZip(zos, baos, promise, "getFiles"))
@@ -239,12 +240,12 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     @Override
-    public Future<Buffer> getFolder(String host, UserNextcloud.TokenProvider userSession, String path) {
+    public Future<Buffer> getFolder(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path) {
         Promise<Buffer> promise = Promise.promise();
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         ZipOutputStream zos = new ZipOutputStream(baos);
         String folderName = Paths.get(path).getFileName().toString();
-        addToZip(host, userSession, path, folderName, zos)
+        addToZip(provider, userSession, path, folderName, zos)
                 .onSuccess(v -> completeZip(zos, baos, promise, "getFolder"))
                 .onFailure(err -> {
                     String messageToFormat = "[Nextcloud@%s::getFolder] Error while building zip archive : %s";
@@ -266,22 +267,22 @@ public class DefaultDocumentsService implements DocumentsService {
      * on each child path reuses copyToWorkspace's own (NextcloudFolder's item paths come back still
      * URL-encoded from the href parsed out of the PROPFIND response).
      *
-     * @param host          host
+     * @param provider          Nextcloud provider
      * @param userSession   User session
      * @param path          Plain (decoded) path of the file/folder on Nextcloud
      * @param zipEntryName  Name (with any parent segments already prefixed) to store this entry under
      * @param zos           Zip stream being built; recursion runs one branch at a time, so writes never overlap
      * @return              Future completed once this file/folder, and all its descendants, are in the zip
      */
-    private Future<Void> addToZip(String host, UserNextcloud.TokenProvider userSession, String path, String zipEntryName, ZipOutputStream zos) {
+    private Future<Void> addToZip(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path, String zipEntryName, ZipOutputStream zos) {
         Promise<Void> promise = Promise.promise();
-        listFiles(host, userSession, path)
+        listFiles(provider, userSession, path)
                 .compose(fileInfo -> {
                     if (fileInfo.isEmpty()) {
                         return Future.<Void>failedFuture("nextcloud.server.file.no.exist");
                     }
                     if (Boolean.FALSE.equals(fileInfo.getJsonObject(0).getBoolean(Field.ISFOLDER))) {
-                        return getFile(host, userSession, StringHelper.encodeUrlForNc(path))
+                        return getFile(provider, userSession, StringHelper.encodeUrlForNc(path))
                                 .compose(response -> {
                                     try {
                                         zos.putNextEntry(new ZipEntry(zipEntryName));
@@ -304,7 +305,7 @@ public class DefaultDocumentsService implements DocumentsService {
                     for (int i = 0; i < childPaths.size(); i++) {
                         String decodedChildPath = StringHelper.decodeUrlForNc(childPaths.get(i)).replace(Field.ASCIISPACE, Field.PLUS_SIGN);
                         String childZipEntryName = zipEntryName + "/" + StringHelper.decodeUrlForNc(childNames.get(i));
-                        current = current.compose(v -> addToZip(host, userSession, decodedChildPath, childZipEntryName, zos));
+                        current = current.compose(v -> addToZip(provider, userSession, decodedChildPath, childZipEntryName, zos));
                     }
                     return current;
                 })
@@ -325,14 +326,14 @@ public class DefaultDocumentsService implements DocumentsService {
 
 
     @Override
-    public Future<JsonObject> moveDocument(String host, UserNextcloud.TokenProvider userSession, String path, String destPath) {
+    public Future<JsonObject> moveDocument(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path, String destPath) {
         Promise<JsonObject> promise = Promise.promise();
 
-        listFiles(host, userSession, destPath)
+        listFiles(provider, userSession, destPath)
                 .onSuccess(fileInfo -> {
                             if (fileInfo.isEmpty()) {
-                                final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
-                                String endpoint = nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" + userSession.userId();
+                                final NextcloudConfig nextcloudConfig = provider;
+                                String endpoint = nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" + userSession.webdavUserId();
                                 authenticate(this.client.requestAbs(HttpMethod.MOVE, endpoint + "/" + StringHelper.encodeUrlForNc(path)), userSession)
                                         .putHeader(Field.DESTINATION, endpoint + "/" + StringHelper.encodeUrlForNc(destPath))
                                         .send(responseAsync -> this.onMoveDocumentHandler(responseAsync, promise));
@@ -368,13 +369,13 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     @Override
-    public Future<JsonObject> deleteDocuments(String host, UserNextcloud.TokenProvider userSession, List<String> paths) {
+    public Future<JsonObject> deleteDocuments(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, List<String> paths) {
         Promise<JsonObject> promise = Promise.promise();
 
         Future<Void> current = Future.succeededFuture();
 
         for (String path : paths) {
-            current = current.compose(v -> this.deleteDocument(host, userSession, path));
+            current = current.compose(v -> this.deleteDocument(provider, userSession, path));
         }
         current
                 .onSuccess(res -> promise.complete(new JsonObject().put(Field.STATUS, Field.OK)))
@@ -388,14 +389,14 @@ public class DefaultDocumentsService implements DocumentsService {
     /**
      * method that delete document / path of folder within document(s)
      *
-     * @param host host
+     * @param provider Nextcloud provider
      * @param   userSession     User Session {@link UserNextcloud.TokenProvider}
      * @param   path            path to delete
      */
-    private Future<Void> deleteDocument(String host, UserNextcloud.TokenProvider userSession, String path) {
+    private Future<Void> deleteDocument(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path) {
         Promise<Void> promise = Promise.promise();
-        final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
-        authenticate(this.client.deleteAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" + userSession.userId() + "/" + path), userSession)
+        final NextcloudConfig nextcloudConfig = provider;
+        authenticate(this.client.deleteAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" + userSession.webdavUserId() + "/" + path), userSession)
                 .send(responseAsync -> onDeleteDocumentHandler(responseAsync, promise));
         return promise.future();
     }
@@ -412,21 +413,21 @@ public class DefaultDocumentsService implements DocumentsService {
      * this method receives may still be URL-encoded (see the decode/"+"-for-space dance already done for
      * the listFiles call above, in moveToWorkspace) — a diff sidesteps that encoding mismatch entirely.
      *
-     * @param host          host
+     * @param provider          Nextcloud provider
      * @param userSession   User session
      * @param path          Path of the file/folder on the Nextcloud server to delete and purge
      * @return              Future completed once the document is deleted and purged from trash
      */
-    private Future<Void> deleteDocumentPermanently(String host, UserNextcloud.TokenProvider userSession, String path) {
+    private Future<Void> deleteDocumentPermanently(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path) {
         Promise<Void> promise = Promise.promise();
-        listTrash(host, userSession)
+        listTrash(provider, userSession)
                 .compose(before -> {
                     Set<String> pathsBefore = new HashSet<>();
                     for (int i = 0; i < before.size(); i++) {
                         pathsBefore.add(before.getJsonObject(i).getString(Field.PATH));
                     }
-                    return deleteDocument(host, userSession, path)
-                            .compose(v -> listTrash(host, userSession))
+                    return deleteDocument(provider, userSession, path)
+                            .compose(v -> listTrash(provider, userSession))
                             .compose(after -> {
                                 List<String> newTrashPaths = new ArrayList<>();
                                 for (int i = 0; i < after.size(); i++) {
@@ -439,7 +440,7 @@ public class DefaultDocumentsService implements DocumentsService {
                                     // Shouldn't happen (the delete above just created one) — nothing left to purge either way.
                                     return Future.<Void>succeededFuture();
                                 }
-                                return deleteDocumentsFromTrashbin(host, userSession, newTrashPaths).mapEmpty();
+                                return deleteDocumentsFromTrashbin(provider, userSession, newTrashPaths).mapEmpty();
                             });
                 })
                 .onSuccess(v -> promise.complete())
@@ -451,14 +452,14 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     @Override
-    public Future<JsonObject> deleteDocumentsFromTrashbin(String host, TokenProvider userSession, List<String> paths) {
+    public Future<JsonObject> deleteDocumentsFromTrashbin(NextcloudConfig provider, TokenProvider userSession, List<String> paths) {
         Promise<JsonObject> promise = Promise.promise();
 
         Future<Void> current = Future.succeededFuture();
 
         for (String path : paths) {
             current = current
-                    .compose(v -> this.deleteDocumentsFromTrashbin(host, userSession, path));
+                    .compose(v -> this.deleteDocumentsFromTrashbin(provider, userSession, path));
         }
         current
                 .onSuccess(res -> promise.complete(new JsonObject().put(Field.STATUS, Field.OK)))
@@ -469,12 +470,12 @@ public class DefaultDocumentsService implements DocumentsService {
         return promise.future();
     }
 
-    /** path is either the full WebDAV href (internal purge) or relative to the user's trashbin (front: "/trash/<file>.d<ts>"). */
-    private Future<Void> deleteDocumentsFromTrashbin(String host, TokenProvider userSession, String path) {
+    /** path is relative to the user's trashbin ("/trash/<file>.d<ts>"), or the full WebDAV href (former clients). */
+    private Future<Void> deleteDocumentsFromTrashbin(NextcloudConfig provider, TokenProvider userSession, String path) {
         Promise<Void> promise = Promise.promise();
-        final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
-        final String trashbinRoot = nextcloudConfig.webdavEndpoint().replace(Field.FILES, "") + Field.TRASHBIN + "/" + userSession.userId();
-        String relativePath = path.startsWith(trashbinRoot) ? path.substring(trashbinRoot.length()) : path;
+        final NextcloudConfig nextcloudConfig = provider;
+        final String trashbinRoot = WebdavPathHelper.trashbinRoot(nextcloudConfig, userSession.webdavUserId());
+        String relativePath = WebdavPathHelper.relativize(path, trashbinRoot);
         if (!relativePath.startsWith("/")) {
             relativePath = "/" + relativePath;
         }
@@ -486,18 +487,18 @@ public class DefaultDocumentsService implements DocumentsService {
     /**
      * Restore documents from trash
      * 
-     * @param host        host
+     * @param provider        Nextcloud provider
      * @param userSession User Session {@link UserNextcloud.TokenProvider}
      * @param paths       list of paths / documents to restore
      * @return
      */
     @Override
-    public Future<Void> restoreDocuments(String host, UserNextcloud.TokenProvider userSession, List<String> paths) {
+    public Future<Void> restoreDocuments(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, List<String> paths) {
         Promise<Void> promise = Promise.promise();
 
-        final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
+        final NextcloudConfig nextcloudConfig = provider;
 
-        if (host == null || nextcloudConfig == null || userSession == null
+        if (nextcloudConfig == null || userSession == null
                 || userSession.userId() == null || (userSession.token() == null && !userSession.hasOAuthAccessToken())) {
             String messageToFormat = "[Nextcloud@%s::restoreDocuments] Invalid input parameters.";
             PromiseHelper.reject(log, messageToFormat, this.getClass().getSimpleName(),
@@ -513,7 +514,7 @@ public class DefaultDocumentsService implements DocumentsService {
         }
 
         String trashbinUrl = nextcloudConfig.host() + nextcloudConfig.webdavEndpoint().replace(Field.FILES, "") + Field.TRASHBIN
-                + "/" + userSession.userId();
+                + "/" + userSession.webdavUserId();
 
         List<Future<Void>> operations = new ArrayList<>();
 
@@ -565,17 +566,16 @@ public class DefaultDocumentsService implements DocumentsService {
     /**
      * List files in the Nextcloud trash
      *
-     * @param host        host
+     * @param provider        Nextcloud provider
      * @param userSession User Session {@link UserNextcloud.TokenProvider}
      * @return Future with a JsonArray of trash entries
      */
     @Override
-    public Future<JsonArray> listTrash(String host, UserNextcloud.TokenProvider userSession) {
+    public Future<JsonArray> listTrash(NextcloudConfig provider, UserNextcloud.TokenProvider userSession) {
         Promise<JsonArray> promise = Promise.promise();
-        final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
+        final NextcloudConfig nextcloudConfig = provider;
 
-        if (host == null
-                || nextcloudConfig == null
+        if (nextcloudConfig == null
                 || userSession == null
                 || userSession.userId() == null
                 || (userSession.token() == null && !userSession.hasOAuthAccessToken())) {
@@ -586,7 +586,7 @@ public class DefaultDocumentsService implements DocumentsService {
         }
 
         String url = nextcloudConfig.host() + nextcloudConfig.webdavEndpoint().replace(Field.FILES, "") + Field.TRASHBIN + "/" +
-                userSession.userId() + "/" + Field.TRASH;
+                userSession.webdavUserId() + "/" + Field.TRASH;
 
         authenticate(this.client.requestAbs(HttpMethod.PROPFIND, url), userSession)
                 .send(responseAsync -> {
@@ -609,6 +609,7 @@ public class DefaultDocumentsService implements DocumentsService {
                         JsonObject xml = XMLHelper.toJsonObject(response.bodyAsString());
                         JsonArray entries = getResultMultiStatus(xml);
                         JsonArray result = parseTrashEntries(entries);
+                        relativizePaths(result, WebdavPathHelper.trashbinRoot(nextcloudConfig, userSession.webdavUserId()));
                         promise.complete(result);
                     } catch (Exception e) {
                         String messageToFormat = "[Nextcloud@%s::listTrash] Failed to parse response : %s";
@@ -617,6 +618,20 @@ public class DefaultDocumentsService implements DocumentsService {
                 });
 
         return promise.future();
+    }
+
+    /**
+     * Make the documents paths relative to the user's root: the WebDAV href, which contains the user's Nextcloud
+     * login, becomes e.g. {@code /Documents/a.txt}, or {@code /trash/a.txt.d1700000000} in the trash bin.
+     *
+     * @param documents documents whose {@code path} is a WebDAV href
+     * @param root      root to remove, see {@link WebdavPathHelper}
+     */
+    private static void relativizePaths(JsonArray documents, String root) {
+        for (int i = 0; i < documents.size(); i++) {
+            JsonObject document = documents.getJsonObject(i);
+            document.put(Field.PATH, WebdavPathHelper.relativize(document.getString(Field.PATH), root));
+        }
     }
 
     /**
@@ -677,13 +692,13 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * method that delete trash
-     * @param host host
+     * @param provider Nextcloud provider
      * @param   userSession     User Session {@link UserNextcloud.TokenProvider}
      */
-    public Future<Void> deleteTrash(String host, UserNextcloud.TokenProvider userSession) {
+    public Future<Void> deleteTrash(NextcloudConfig provider, UserNextcloud.TokenProvider userSession) {
         Promise<Void> promise = Promise.promise();
-        final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
-        authenticate(this.client.deleteAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint().replace(Field.FILES, "") + Field.TRASHBIN + "/" + userSession.userId() + "/" + Field.TRASH), userSession)
+        final NextcloudConfig nextcloudConfig = provider;
+        authenticate(this.client.deleteAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint().replace(Field.FILES, "") + Field.TRASHBIN + "/" + userSession.webdavUserId() + "/" + Field.TRASH), userSession)
                 .send(responseAsync -> onDeleteDocumentHandler(responseAsync, promise));
         return promise.future();
     }
@@ -710,8 +725,7 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     @Override
-    public Future<JsonArray> uploadStreamedMultipleFiles(String headerCount, HttpServerRequest request, UserNextcloud.TokenProvider user, Vertx vertx) {
-        final String host = Renders.getHost(request);
+    public Future<JsonArray> uploadStreamedMultipleFiles(NextcloudConfig provider, String headerCount, HttpServerRequest request, UserNextcloud.TokenProvider user, Vertx vertx) {
         String path = request.getParam(Field.PATH);
         request.response().setChunked(true);
         request.setExpectMultipart(true);
@@ -753,7 +767,7 @@ public class DefaultDocumentsService implements DocumentsService {
                 });
 
                 upload.endHandler(v -> {
-                    uploadStreamedFile(host, user, attachment, path, tmpFile, vertx)
+                    uploadStreamedFile(provider, user, attachment, path, tmpFile, vertx)
                             .onSuccess(res -> {
                                 try { Files.deleteIfExists(tmpFile); } catch (IOException ignored) {}
                                 if (incrementFile.incrementAndGet() == Integer.parseInt(totalFilesToUpload) && !responseSent.get()) {
@@ -777,18 +791,18 @@ public class DefaultDocumentsService implements DocumentsService {
         return promise.future();
     }
 
-    private Future<JsonObject> uploadStreamedFile(String host, UserNextcloud.TokenProvider user, Attachment file, String path, Path tmpFile, Vertx vertx) {
+    private Future<JsonObject> uploadStreamedFile(NextcloudConfig provider, UserNextcloud.TokenProvider user, Attachment file, String path, Path tmpFile, Vertx vertx) {
         Promise<JsonObject> promise = Promise.promise();
         String finalPath = (path != null ? path + "/" : "") + file.metadata().filename();
 
-        this.getUniqueFileName(host, user, finalPath, 0)
+        this.getUniqueFileName(provider, user, finalPath, 0)
                 .onSuccess(filePath -> {
-                    final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
+                    final NextcloudConfig nextcloudConfig = provider;
 
                     vertx.fileSystem().open(tmpFile.toString(), new OpenOptions())
                             .onSuccess(asyncFile -> {
                                 authenticate(client.putAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" +
-                                                user.userId() + "/" + StringHelper.encodeUrlForNc(filePath)), user)
+                                                user.webdavUserId() + "/" + StringHelper.encodeUrlForNc(filePath)), user)
                                         .as(BodyCodec.jsonObject())
                                         .sendStream(asyncFile, ar -> {
                                             try { Files.deleteIfExists(tmpFile); } catch (IOException ignored) {}
@@ -813,7 +827,7 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Upload multiple files to the nextcloud
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession      User session
      * @param files            List of files to upload
      * @param path             Final path on Nextcloud
@@ -821,7 +835,7 @@ public class DefaultDocumentsService implements DocumentsService {
      */
     @Override
     @Deprecated
-    public Future<JsonArray> uploadFiles(String host, UserNextcloud.TokenProvider userSession, List<Attachment> files, String path) {
+    public Future<JsonArray> uploadFiles(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, List<Attachment> files, String path) {
         Promise<JsonArray> promise = Promise.promise();
         Future<JsonObject> current = Future.succeededFuture();
         JsonArray stateUploadedFiles = new JsonArray();
@@ -830,7 +844,7 @@ public class DefaultDocumentsService implements DocumentsService {
                 if (res != null) {
                     stateUploadedFiles.add(res);
                 }
-                return this.uploadFile(host, userSession, file, path, Boolean.TRUE);
+                return this.uploadFile(provider, userSession, file, path, Boolean.TRUE);
             });
         }
         current
@@ -859,7 +873,7 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Create folder into workspace and copy every file from NC folder to new workspace folder.
-     * @param host host
+     * @param provider Nextcloud provider
      * @param fileInfo      Information about the file
      * @param file          Path to the file on nc server
      * @param parentId      Identifier of the parent in the workspace (if you want to create the new folder under specific one)
@@ -869,7 +883,7 @@ public class DefaultDocumentsService implements DocumentsService {
      * @param protectedContent  Whether the documents go to the documents added from applications
      * @return              Infos about the copy
      */
-    Future<JsonObject> folderCopy(String host, JsonArray fileInfo, String file, String parentId, UserInfos user,
+    Future<JsonObject> folderCopy(NextcloudConfig provider, JsonArray fileInfo, String file, String parentId, UserInfos user,
                                   UserNextcloud.TokenProvider userSession, String application, boolean protectedContent) {
         Promise<JsonObject> promise = Promise.promise();
         JsonObject folderData = new JsonObject();
@@ -890,7 +904,7 @@ public class DefaultDocumentsService implements DocumentsService {
                 .compose(folderInfos -> {
                     ncFolder.setWorkspaceId(folderInfos.getString(Field.UNDERSCORE_ID));
                     folderData.put(Field.DATA, folderInfos);
-                    return copyDocumentToWorkspace(host, userSession, user, ncFolder.getFolderItemPath(),
+                    return copyDocumentToWorkspace(provider, userSession, user, ncFolder.getFolderItemPath(),
                             ncFolder.getWorkspaceId(), application, protectedContent);
                 })
                 .onSuccess(resultFolderMove -> promise.complete(folderData.getJsonObject(Field.DATA)
@@ -907,7 +921,7 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Create folder into workspace and move every file from NC folder to new workspace folder.
-     * @param host host
+     * @param provider Nextcloud provider
      * @param fileInfo      Information about the file
      * @param file          Path to the file on nc server
      * @param parentId      Identifier of the parent in the workspace (if you want to create the new folder under specific one)
@@ -915,14 +929,14 @@ public class DefaultDocumentsService implements DocumentsService {
      * @param userSession   Session infos
      * @return              Infos about the move
      */
-    Future<JsonObject> folderMove(String host, JsonArray fileInfo, String file, String parentId, UserInfos user, UserNextcloud.TokenProvider userSession) {
+    Future<JsonObject> folderMove(NextcloudConfig provider, JsonArray fileInfo, String file, String parentId, UserInfos user, UserNextcloud.TokenProvider userSession) {
         Promise<JsonObject> promise = Promise.promise();
         JsonObject result = new JsonObject();
 
-        folderCopy(host, fileInfo, file, parentId, user, userSession, Field.APP, false)
+        folderCopy(provider, fileInfo, file, parentId, user, userSession, Field.APP, false)
                 .compose(folderCopyInfos -> {
                     result.put(Field.RESULT, folderCopyInfos);
-                    return deleteDocumentPermanently(host, userSession, file);
+                    return deleteDocumentPermanently(provider, userSession, file);
                 })
                 .onSuccess(deleteStatus -> promise.complete(result.getJsonObject(Field.RESULT)))
                 .onFailure(err -> {
@@ -935,7 +949,7 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Copy all the files listed in the filesPath from nextcloud to workspace.
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession       User session
      * @param user              User infos
      * @param filesPath         Path of all the files to move
@@ -944,7 +958,7 @@ public class DefaultDocumentsService implements DocumentsService {
      * @param protectedContent  Whether the documents go to the documents added from applications
      * @return                  Future list of JsonObject with infos about every file copied
      */
-    public Future<List<JsonObject>> copyDocumentToWorkspace(String host, UserNextcloud.TokenProvider userSession,
+    public Future<List<JsonObject>> copyDocumentToWorkspace(NextcloudConfig provider, UserNextcloud.TokenProvider userSession,
                                                       UserInfos user,
                                                       List<String> filesPath,
                                                       String parentId,
@@ -955,7 +969,7 @@ public class DefaultDocumentsService implements DocumentsService {
         Map<String, Future<JsonObject>> result = new HashMap<>();
         for (String file : filesPath) {
             current = current.compose(v -> {
-                Future<JsonObject> future = copyToWorkspace(host, userSession, user,
+                Future<JsonObject> future = copyToWorkspace(provider, userSession, user,
                         file.startsWith("/") ? file.substring(1) : file, parentId, application, protectedContent);
                 Promise<JsonObject> succeedPromise = Promise.promise();
                 future.onComplete(r -> {
@@ -980,7 +994,7 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Move all the files listed in the filesPath from nextcloud to workspace.
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession       User session
      * @param user              User infos
      * @param filesPath         Path of all the files to move
@@ -988,7 +1002,7 @@ public class DefaultDocumentsService implements DocumentsService {
      * @return                  Future list of JsonObject with infos about every file moved
      */
     @Override
-    public Future<List<JsonObject>> moveDocumentToWorkspace(String host, UserNextcloud.TokenProvider userSession,
+    public Future<List<JsonObject>> moveDocumentToWorkspace(NextcloudConfig provider, UserNextcloud.TokenProvider userSession,
                                                             UserInfos user,
                                                             List<String> filesPath,
                                                             String parentId) {
@@ -997,7 +1011,7 @@ public class DefaultDocumentsService implements DocumentsService {
         Map<String, Future<JsonObject>> result = new HashMap<>();
         for (String file : filesPath) {
             current = current.compose(v -> {
-                Future<JsonObject> future = moveToWorkspace(host, userSession, user, file.startsWith("/") ? file.substring(1) : file, parentId);
+                Future<JsonObject> future = moveToWorkspace(provider, userSession, user, file.startsWith("/") ? file.substring(1) : file, parentId);
                 Promise<JsonObject> succeedPromise = Promise.promise();
                 future.onComplete(r -> {
                             result.put(file, future);
@@ -1019,14 +1033,14 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     /** Copy one document from Nextcloud to Workspace
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession       User session
      * @param user              User infos
      * @param file              Path of the file you want to move
      * @param parentId          Identifier of the previous folder if moving in a folder
      * @return                  Future Json with the infos about the copy
      */
-    private Future<JsonObject> copyToWorkspace(String host, UserNextcloud.TokenProvider userSession,
+    private Future<JsonObject> copyToWorkspace(NextcloudConfig provider, UserNextcloud.TokenProvider userSession,
                                                UserInfos user,
                                                String file,
                                                String parentId,
@@ -1035,7 +1049,7 @@ public class DefaultDocumentsService implements DocumentsService {
         Promise<JsonObject> promiseResult = Promise.promise();
         //The listFiles function here is called to gather data on one specific file.
         String decodedPath = StringHelper.decodeUrlForNc(file).replace(Field.ASCIISPACE, Field.PLUS_SIGN);
-        listFiles(host, userSession, decodedPath)
+        listFiles(provider, userSession, decodedPath)
                 .onSuccess(fileInfo -> {
                     if (!fileInfo.isEmpty()) {
                         JsonObject resJson = fileInfo.getJsonObject(0);
@@ -1046,7 +1060,7 @@ public class DefaultDocumentsService implements DocumentsService {
                             return;
                         }
                         if (Boolean.FALSE.equals(fileInfo.getJsonObject(0).getBoolean(Field.ISFOLDER))) {
-                            storeFileWorkspace(host, userSession, user, file, parentId, application, protectedContent).onComplete(fileInfos -> {
+                            storeFileWorkspace(provider, userSession, user, file, parentId, application, protectedContent).onComplete(fileInfos -> {
                                 if (fileInfos.succeeded()) {
                                     promiseResult.complete(fileInfos.result());
                                 }
@@ -1055,7 +1069,7 @@ public class DefaultDocumentsService implements DocumentsService {
                                 }
                             });
                         } else {
-                            folderCopy(host, fileInfo, file, parentId, user, userSession, application, protectedContent)
+                            folderCopy(provider, fileInfo, file, parentId, user, userSession, application, protectedContent)
                                     .onSuccess(promiseResult::complete)
                                     .onFailure(err -> {
                                         String messageToFormat = "[Nextcloud@%s::copyToWorkspace] Error while handling folder copy : %s";
@@ -1076,21 +1090,21 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     /** Move one document from Nextcloud to Workspace
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession       User session
      * @param user              User infos
      * @param file              Path of the file you want to move
      * @param parentId          Identifier of the previous folder if moving in a folder
      * @return                  Future Json with the infos about the move
      */
-    private Future<JsonObject> moveToWorkspace(String host, UserNextcloud.TokenProvider userSession,
+    private Future<JsonObject> moveToWorkspace(NextcloudConfig provider, UserNextcloud.TokenProvider userSession,
                                                UserInfos user,
                                                String file,
                                                String parentId) {
         Promise<JsonObject> promiseResult = Promise.promise();
         //The listFiles function here is called to gather data on one specific file.
         String decodedPath = StringHelper.decodeUrlForNc(file).replace(Field.ASCIISPACE, Field.PLUS_SIGN);
-        listFiles(host, userSession, decodedPath)
+        listFiles(provider, userSession, decodedPath)
                 .onSuccess(fileInfo -> {
                     if (!fileInfo.isEmpty()) {
                         JsonObject resJson = fileInfo.getJsonObject(0);
@@ -1101,7 +1115,7 @@ public class DefaultDocumentsService implements DocumentsService {
                             return;
                         }
                         if (Boolean.FALSE.equals(fileInfo.getJsonObject(0).getBoolean(Field.ISFOLDER))) {
-                            retrieveAndDeleteFile(host, userSession, user, file, parentId)
+                            retrieveAndDeleteFile(provider, userSession, user, file, parentId)
                                     .onComplete(fileInfos -> {
                                 if (fileInfos.succeeded()) {
                                     promiseResult.complete(fileInfos.result());
@@ -1110,7 +1124,7 @@ public class DefaultDocumentsService implements DocumentsService {
                                 }
                             });
                         } else {
-                            folderMove(host, fileInfo, file, parentId, user, userSession)
+                            folderMove(provider, fileInfo, file, parentId, user, userSession)
                                     .onSuccess(promiseResult::complete)
                                     .onFailure(err -> {
                                         String messageToFormat = "[Nextcloud@%s::moveToWorkspace] Error while handling folder move : %s";
@@ -1133,20 +1147,20 @@ public class DefaultDocumentsService implements DocumentsService {
     /**
      * Copy a file from Nextcloud server to workspace and then delete it from nextcloud
      * If the storage succeed, delete the document from nextcloud, otherwise return a failed future.
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession       User session
      * @param user              User infos
      * @param filePath          Path of the file on nextcloud server
      * @param parentId          Identifier of the previous folder if moving in a folder
      * @return                  Future with the status of the action
      */
-    private Future<JsonObject> retrieveAndDeleteFile(String host, UserNextcloud.TokenProvider userSession, UserInfos user, String filePath, String parentId) {
+    private Future<JsonObject> retrieveAndDeleteFile(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, UserInfos user, String filePath, String parentId) {
         Promise<JsonObject> promise = Promise.promise();
         Map<String, JsonObject> result = new HashMap<>();
-        storeFileWorkspace(host, userSession, user, filePath, parentId, Field.APP, false)
+        storeFileWorkspace(provider, userSession, user, filePath, parentId, Field.APP, false)
                 .compose(res -> {
                     result.put(Field.RESULT, res);
-                    return deleteDocumentPermanently(host, userSession, filePath);
+                    return deleteDocumentPermanently(provider, userSession, filePath);
                 })
                 .onSuccess(res -> promise.complete(result.get(Field.RESULT)))
                 .onFailure(err -> {
@@ -1159,21 +1173,21 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Retrieve file from user's Nextcloud space and store it in his ENT workspace
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession       User session
      * @param user              User infos
      * @param filePath          Path of the file on nextcloud server
      * @param parentId          Identifier of the previous folder if moving in a folder
      * @return                  Future with the status of the action
      */
-    private Future<JsonObject> storeFileWorkspace(String host, UserNextcloud.TokenProvider userSession, UserInfos user,
+    private Future<JsonObject> storeFileWorkspace(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, UserInfos user,
                                                   String filePath, String parentId, String application,
                                                   boolean protectedContent) {
         Promise<JsonObject> promise = Promise.promise();
         String[] splitPath = filePath.split("/");
         String fileName = splitPath[splitPath.length - 1];
         JsonObject[] fileInfos = new JsonObject[1];
-        getFile(host, userSession, filePath)
+        getFile(provider, userSession, filePath)
                 .compose(buffer ->
                         FileHelper.writeBuffer(storage, buffer.bodyAsBuffer(), buffer.headers().get(Field.CONTENT_TYPE_HEADER), fileName)
                 )
@@ -1243,20 +1257,20 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * upload file
-     *  @param host host
+     *  @param provider Nextcloud provider
      *  @param user              User session token
      *  @param file              Data about the file to upload
      *  @param path              Path where files will be uploaded on the nextcloud
      *  @param deleteFromStorage Delete file from local storage after upload
      */
     @Override
-    public Future<JsonObject> uploadFile(String host, UserNextcloud.TokenProvider user, Attachment file, String path, Boolean deleteFromStorage) {
+    public Future<JsonObject> uploadFile(NextcloudConfig provider, UserNextcloud.TokenProvider user, Attachment file, String path, Boolean deleteFromStorage) {
         //Final path on the nextcloud server
         String finalPath = (path != null ? path + "/" : "" ) + file.metadata().filename();
         Promise<JsonObject> promise = Promise.promise();
-        this.getUniqueFileName(host, user, finalPath, 0) //check if the file currently exists on the nextcloud server
+        this.getUniqueFileName(provider, user, finalPath, 0) //check if the file currently exists on the nextcloud server
                 .onSuccess(filePath -> {
-                    final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
+                    final NextcloudConfig nextcloudConfig = provider;
                     //Read the file on the vertx container, id is needed to locate it
                     storage.readFile(file.id(), res -> {
                         if (res == null) {
@@ -1264,7 +1278,7 @@ public class DefaultDocumentsService implements DocumentsService {
                             PromiseHelper.reject(log, messageToFormat, this.getClass().getSimpleName(), new Exception(file.id()), promise);
                             return;
                         }
-                        authenticate(this.client.putAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" + user.userId() + "/" + StringHelper.encodeUrlForNc(filePath)), user)
+                        authenticate(this.client.putAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" + user.webdavUserId() + "/" + StringHelper.encodeUrlForNc(filePath)), user)
                                 .as(BodyCodec.jsonObject())
                                 .sendBuffer(res, responseAsync -> {
                                     if (responseAsync.failed()) {
@@ -1291,7 +1305,7 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Copy all the documents listed in id idList from workspace to Nextcloud
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession   User session
      * @param user          User infos
      * @param idList        Identifier of all the documents to move
@@ -1299,12 +1313,12 @@ public class DefaultDocumentsService implements DocumentsService {
      * @return              Future Json with all the status infos about the copy.
      */
     @Override
-    public Future<JsonObject> copyDocumentsFromWorkspaceToNC(String host, UserNextcloud.TokenProvider userSession, UserInfos user, List<String> idList, String parentName) {
+    public Future<JsonObject> copyDocumentsFromWorkspaceToNC(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, UserInfos user, List<String> idList, String parentName) {
         Promise<JsonObject> promise = Promise.promise();
         JsonArray results = new JsonArray();
         Future<JsonObject> current = Future.succeededFuture();
         for (String id : idList) {
-            current = current.compose(v -> completeResult(processDocumentCopy(host, userSession, user, id, parentName) ,id, results));
+            current = current.compose(v -> completeResult(processDocumentCopy(provider, userSession, user, id, parentName) ,id, results));
         }
         current.onSuccess(res -> {
                     promise.complete(new JsonObject().put(Field.DATA, results));
@@ -1318,12 +1332,12 @@ public class DefaultDocumentsService implements DocumentsService {
     }
 
     @Override
-    public Future<JsonArray> copyStorageFilesToNC(String host, UserNextcloud.TokenProvider userSession, List<Attachment> files, String path) {
+    public Future<JsonArray> copyStorageFilesToNC(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, List<Attachment> files, String path) {
         String folderPath = normalizeFolderPath(path);
         JsonArray results = new JsonArray();
         Future<Void> current = Future.succeededFuture();
         for (Attachment file : files) {
-            current = current.compose(v -> uploadFile(host, userSession, file, folderPath, Boolean.FALSE)
+            current = current.compose(v -> uploadFile(provider, userSession, file, folderPath, Boolean.FALSE)
                     .otherwise(err -> new JsonObject().put(Field.ERROR, err.getMessage()))
                     .map(uploadResult -> results.add(storageCopyResult(file, uploadResult)))
                     .mapEmpty());
@@ -1373,7 +1387,7 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Move all the documents listed in id idList from workspace to Nextcloud
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession   User session
      * @param user          User infos
      * @param idList        Identifier of all the documents to move
@@ -1381,12 +1395,12 @@ public class DefaultDocumentsService implements DocumentsService {
      * @return              Future Json with all the status infos about the move.
      */
     @Override
-    public Future<JsonObject> moveDocumentsFromWorkspaceToNC(String host, UserNextcloud.TokenProvider userSession, UserInfos user, List<String> idList, String parentName) {
+    public Future<JsonObject> moveDocumentsFromWorkspaceToNC(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, UserInfos user, List<String> idList, String parentName) {
         Promise<JsonObject> promise = Promise.promise();
         JsonArray results = new JsonArray();
         Future<JsonObject> current = Future.succeededFuture();
                     for (String id : idList) {
-                        current = current.compose(v -> completeResult(processDocumentMove(host, userSession, user, id, parentName) ,id, results));
+                        current = current.compose(v -> completeResult(processDocumentMove(provider, userSession, user, id, parentName) ,id, results));
                     }
                     current.onSuccess(res -> {
                                 promise.complete(new JsonObject().put(Field.DATA, results));
@@ -1400,14 +1414,14 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      *  Handle document copy from workspace to nextcloud
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession   User session
      * @param user          User data
      * @param id            Identifier of the document
      * @param parentPath    The parent path in the nextcloud server
      * @return              Future with details about the copy
      */
-    private Future<JsonObject> processDocumentCopy(String host, UserNextcloud.TokenProvider userSession, UserInfos user, String id, String parentPath) {
+    private Future<JsonObject> processDocumentCopy(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, UserInfos user, String id, String parentPath) {
         Promise<JsonObject> promise = Promise.promise();
         JsonObject action = new JsonObject()
                 .put(Field.ACTION, WorkspaceEventBusActions.GETDOCUMENT.action())
@@ -1415,9 +1429,9 @@ public class DefaultDocumentsService implements DocumentsService {
         EventBusHelper.requestJsonObject(eventBus, action)
                 .compose(document -> {
                     if (document.containsKey(Field.ETYPE) && document.getString(Field.ETYPE).equals(Field.FOLDER)) {
-                        return processFolderCopy(host, userSession, user, document, parentPath);
+                        return processFolderCopy(provider, userSession, user, document, parentPath);
                     } else {
-                        return sendWorkspaceFileToNC(host, userSession, id, parentPath);
+                        return sendWorkspaceFileToNC(provider, userSession, id, parentPath);
                     }
                 })
                 .onSuccess(promise::complete)
@@ -1430,16 +1444,16 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      *  Handle document move from workspace to nextcloud
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession   User session
      * @param user          User data
      * @param id            Identifier of the document
      * @param parentPath    The parent path in the nextcloud server
      * @return              Future with details about the move
      */
-    private Future<JsonObject> processDocumentMove(String host, UserNextcloud.TokenProvider userSession, UserInfos user, String id, String parentPath) {
+    private Future<JsonObject> processDocumentMove(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, UserInfos user, String id, String parentPath) {
         Promise<JsonObject> promise = Promise.promise();
-        processDocumentCopy(host, userSession, user, id, parentPath)
+        processDocumentCopy(provider, userSession, user, id, parentPath)
                 .onSuccess(res -> {
                     JsonObject delete =  new JsonObject()
                             .put(Field.ACTION, WorkspaceEventBusActions.DELETE.action())
@@ -1458,28 +1472,28 @@ public class DefaultDocumentsService implements DocumentsService {
     /**
      * Copy a folder from workspace to nextcloud
      *
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession User session
      * @param user        User data
      * @param document    Data about the moved document
      * @param parentPath  The parent path in the nextcloud server.
      * @return Future with the details of the copy
      */
-    private Future<JsonObject> processFolderCopy(String host, UserNextcloud.TokenProvider userSession, UserInfos user, JsonObject document, String parentPath) {
+    private Future<JsonObject> processFolderCopy(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, UserInfos user, JsonObject document, String parentPath) {
         Promise<JsonObject> promise = Promise.promise();
         JsonObject folderData = new JsonObject();
         JsonObject action = new JsonObject()
                 .put(Field.ACTION, WorkspaceEventBusActions.LIST.action())
                 .put(Field.USERID_CAPS, userSession.userId())
                 .put(Field.PARENTID, document.getString(Field.UNDERSCORE_ID));
-        getUniqueFileName(host, userSession, (parentPath != null ? parentPath + "/" : "") + document.getString(Field.NAME), 0)
+        getUniqueFileName(provider, userSession, (parentPath != null ? parentPath + "/" : "") + document.getString(Field.NAME), 0)
                 .compose(path -> {
                     folderData.put(Field.PATH, path);
-                    return createFolder(host, userSession, StringHelper.encodeUrlForNc(path.replace(Field.ASCIISPACE, " ")));
+                    return createFolder(provider, userSession, StringHelper.encodeUrlForNc(path.replace(Field.ASCIISPACE, " ")));
                 })
                 .compose(status -> EventBusHelper.requestJsonArray(eventBus, action))
                 .compose(res ->
-                        copyDocumentsFromWorkspaceToNC(host, userSession,
+                        copyDocumentsFromWorkspaceToNC(provider, userSession,
                                 user,
                                 res.stream().map(listItem -> ((JsonObject) listItem).getString(Field.UNDERSCORE_ID)).collect(Collectors.toList()),
                                 folderData.getString(Field.PATH)))
@@ -1498,13 +1512,13 @@ public class DefaultDocumentsService implements DocumentsService {
     /**
      * Recursively call nextcloud API to know if a file with the same name exists on nextcloud server, if the answer is yes,
      * call again this method with a number of copy after the initial name (e.g. name (1).txt).
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession       Session of the user.
      * @param path              The path of the file.
      * @param duplicateNumber   Number of previous call to this function.
      * @return                  A file name which is not already used on the nextcloud.
      */
-    private Future<String> getUniqueFileName(String host, UserNextcloud.TokenProvider userSession, String path, int duplicateNumber) {
+    private Future<String> getUniqueFileName(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path, int duplicateNumber) {
         Promise<String> promise = Promise.promise();
         if (path == null) {
             promise.complete(null);
@@ -1518,12 +1532,12 @@ public class DefaultDocumentsService implements DocumentsService {
             fileName = path.substring(0, i);
         }
         String finalPath = fileName + (duplicateNumber != 0 ? " (" + duplicateNumber + ")" : "") + extension;
-        listFiles(host, userSession, finalPath)
+        listFiles(provider, userSession, finalPath)
                 .onSuccess(filesData -> {
                     if (filesData.isEmpty())
                         promise.complete(finalPath);
                     else {
-                        getUniqueFileName(host, userSession,  path, duplicateNumber + 1)
+                        getUniqueFileName(provider, userSession,  path, duplicateNumber + 1)
                                 .onSuccess(promise::complete)
                                 .onFailure(err -> {
                                     String messageToFormat = "[Nextcloud@%s::getUniqueFileName] Error while generating duplicate name : %s";
@@ -1540,23 +1554,23 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Retrieve a file from workspace and send it to Nextcloud.
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession   User session
      * @param id            Identifier of the file
      * @param parentName    Name of the parent folder in Nextcloud
      * @return              Future Json with result of the upload
      */
-    private Future<JsonObject> sendWorkspaceFileToNC(String host, UserNextcloud.TokenProvider userSession, String id, String parentName) {
+    private Future<JsonObject> sendWorkspaceFileToNC(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String id, String parentName) {
         Promise<JsonObject> promise = Promise.promise();
         String finalPath = (parentName != null ? parentName + "/" : "" );
 
         workspaceHelper.readDocument(id, file -> {
             if (file != null) {
                 String docName = file.getDocument().getString(Field.NAME);
-                getUniqueFileName(host, userSession, StringHelper.encodeUrlForNc(finalPath + docName), 0)
+                getUniqueFileName(provider, userSession, StringHelper.encodeUrlForNc(finalPath + docName), 0)
                         .onSuccess(name -> {
-                            final NextcloudConfig nextcloudConfig = this.nextcloudConfigMapByHost.get(host);
-                            authenticate(this.client.putAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" + userSession.userId() + "/" +
+                            final NextcloudConfig nextcloudConfig = provider;
+                            authenticate(this.client.putAbs(nextcloudConfig.host() + nextcloudConfig.webdavEndpoint() + "/" + userSession.webdavUserId() + "/" +
                                             name), userSession)
                                     .sendBuffer(file.getData(), responseAsync -> {
                                         if (responseAsync.failed()) {
@@ -1582,13 +1596,13 @@ public class DefaultDocumentsService implements DocumentsService {
 
     /**
      * Create a new folder in the Nextcloud space
-     * @param host host
+     * @param provider Nextcloud provider
      * @param userSession   User session
      * @param path          Path of the new folder in Nextcloud
      * @return              Future JsonObject with the status of the creation
      */
-    public Future<JsonObject> createFolderNextcloud(String host, UserNextcloud.TokenProvider userSession, String path) {
-        return createFolder(host, userSession, StringHelper.encodeUrlForNc(path.replace(Field.ASCIISPACE, " ")));
+    public Future<JsonObject> createFolderNextcloud(NextcloudConfig provider, UserNextcloud.TokenProvider userSession, String path) {
+        return createFolder(provider, userSession, StringHelper.encodeUrlForNc(path.replace(Field.ASCIISPACE, " ")));
     }
 
 

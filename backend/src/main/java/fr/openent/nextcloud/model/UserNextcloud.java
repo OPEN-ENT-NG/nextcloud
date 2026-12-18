@@ -115,6 +115,7 @@ public class UserNextcloud {
         private String userName;
         private String token;
         private String accessToken;
+        private String oauthUserId;
 
         public String userId() {
             return userId;
@@ -130,6 +131,23 @@ public class UserNextcloud {
 
         public String accessToken() {
             return accessToken;
+        }
+
+        /**
+         * @return Nextcloud login of the OAuth2 identity, which may differ from the ENT user identifier
+         */
+        public String oauthUserId() {
+            return oauthUserId;
+        }
+
+        /**
+         * Nextcloud login to use in WebDAV paths: it must be the one of the identity used by {@code authenticate},
+         * i.e. the OAuth2 identity when an access token is used, the ENT user identifier otherwise (app password).
+         *
+         * @return Nextcloud login of the authenticated identity
+         */
+        public String webdavUserId() {
+            return hasOAuthAccessToken() && oauthUserId != null && !oauthUserId.isEmpty() ? oauthUserId : userId;
         }
 
         public TokenProvider setUserId(String userId) {
@@ -149,6 +167,11 @@ public class UserNextcloud {
 
         public TokenProvider setAccessToken(String accessToken) {
             this.accessToken = accessToken;
+            return this;
+        }
+
+        public TokenProvider setOauthUserId(String oauthUserId) {
+            this.oauthUserId = oauthUserId;
             return this;
         }
 

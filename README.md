@@ -52,6 +52,70 @@ nextcloudWebdavAPI=/remote.php/dav/files
 nextcloudQuota=2 GB
 </pre>
 
+### Several hosts and providers
+
+`nextcloud-providers` configures Nextcloud per ENT host (the key is the request host). Each host entry is either
+a single provider (same keys as above), or several providers:
+
+<pre>
+"nextcloud-providers": {
+  "ent-a.example.fr": { "nextcloud-host": "...", "admin-credential": {...}, "endpoint": {...} },
+  "ent-b.example.fr": {
+    "default": "default",
+    "providers": {
+      "default":  { "label": "Documents synchronisés", "nextcloud-host": "...", "admin-credential": {...}, "endpoint": {...}, "oauth-client": {...} },
+      "nc-nuage": { "label": "Nuage", "right": "nuage", "nextcloud-host": "...", "endpoint": {...}, "oauth-client": {...} }
+    }
+  }
+}
+</pre>
+
+- `default` names the default provider; it is optional and defaults to `"default"`.
+- A single-provider configuration (flat or per host) gets the identifier `default`.
+- Provider identifiers are stored with the users' sessions: **never rename one**. The historical provider of a host must keep the identifier `default`.
+- A provider supports accounts provisioning (password mode) when `admin-credential` is set, and OAuth2 when `oauth-client.client-id` is set. Both can be set on the same provider.
+- The module refuses to start when a host's `default` is not one of its providers, or when `providers` is empty.
+- HTTP routes take an optional `provider` query parameter (e.g. `/nextcloud/files/user/:userid?provider=nc-nuage`);
+  without it, the host's default provider is used. An unknown provider, or one of another host, answers
+  `404 {"error": "nextcloud.provider.unknown"}`.
+- A user has one session per provider, created on first access to each provider.
+- OAuth2: `GET /nextcloud/user/oauth2/init?provider=<id>` starts the flow for a provider (`400` if it has no
+  `oauth-client`). The single callback `/nextcloud/user/oauth2/client` finds the provider back from a signed cookie,
+  so every OAuth2 client of a host declares the same `oauth-redirect-uri`. On success the popup sends
+  `{"type": "nextcloud-connected", "providerId": "<id>"}` to its opener.
+  `GET /nextcloud/user/:userid/oauth2/status?provider=<id>` tells whether the user is connected to a provider.
+  `DELETE /nextcloud/user/:userid/oauth2?provider=<id>` unlinks the account: the OAuth2 tokens stored for this
+  provider are removed (the app password of a provisioned account, if any, is kept). The token is not revoked on
+  Nextcloud's side; the user can revoke the access in their Nextcloud security settings.
+- File routes answer `401 {"error": "nextcloud.session.missing"}` when the user has no usable session on the provider:
+  no app password and no valid OAuth2 token (account not linked yet, or refresh token revoked). The client should
+  then offer to (re)link the account. An expired access token is refreshed transparently; when Nextcloud refuses the
+  refresh, the tokens are removed.
+- Documents `path` are relative to the user's root (`/Documents/a.txt`, `/trash/a.txt.d1700000000` in the trash bin),
+  not WebDAV hrefs: the user's Nextcloud login, which differs from the ENT user id with OAuth2, never has to be known
+  by clients. They are kept URL-encoded.
+- `GET /nextcloud/user/:userid` (user info and quota) uses the admin account when the provider has one, otherwise
+  the user's own session (OCS `/cloud/user`), answering `401 nextcloud.session.missing` without one.
+- Statistics: ACCESS and CREATE events of the historical provider keep the module `Nextcloud`; those of another
+  provider use the module `Nextcloud-<providerId>` (e.g. `Nextcloud-nc-nuage`), through the `override-module`
+  attribute.
+- When ENT users are deleted, their Nextcloud sessions are removed on every provider (`nextcloud.user` rows). Their
+  Nextcloud accounts and files are not deleted on the Nextcloud servers.
+- When duplicate ENT users are merged, the OAuth2 links of the disappearing user go to the kept user (unless it already
+  has a session on that provider), and the other sessions of the disappearing user are removed. In password mode, the
+  disappearing user's Nextcloud account (login = its ENT id) is not reachable from the kept user.
+- `label` (optional, at the provider level) is the display name of the provider's root folder in the ENT workspace.
+  `GET /nextcloud/config/providers` lists the providers of the request host:
+  `{"data": [{"id", "label", "isDefault", "supportsPassword", "supportsOAuth"}]}`, restricted to the providers the user holds the right of.
+- `right` (optional, at the provider level) is the workflow right a user needs to use the provider: `view` (the Nextcloud
+  right, default) or `nuage` (the Nuage right, declared by `NextcloudController|nuage`). Any other value stops the module
+  at startup. Every route targeting a provider (files, user info, OAuth init/callback/status, `/config/url`,
+  `/config/isNextcloudUrlHidden`, `provide/token`) checks the right of that provider, so a user holding only the Nuage
+  right can use Nuage but not the historical Nextcloud, and the reverse. `/config/providers` needs the right of one
+  provider of the host. Unlinking an OAuth account (`DELETE /user/:userid/oauth2`) only checks the owner, so that a user
+  whose right was withdrawn can still revoke their tokens. The event bus `copyFromStorage` action does not check rights:
+  its caller (workspace) is trusted.
+
 ## Console Nextcloud (desktop)
 
 The route to retrieve the Nextcloud desktop client configuration (within the intranet) is protected by a workflow permission. To access it from outside, and especially from the client, a connector must be created in the intranet:
@@ -103,6 +167,7 @@ The files stay in the ENT storage. **The calling module must check that the user
   "action": "copyFromStorage",
   "userId": "<ENT user id, owner of the destination Nextcloud>",
   "host": "<request host, key of the Nextcloud configuration>",
+  "providerId": "<optional, Nextcloud provider of the host; its default provider when absent>",
   "path": "/Documents/Casier/",
   "files": [
     { "fileId": "<ENT storage file id>", "metadata": { "filename": "report.pdf", "content-type": "application/pdf", "size": 1024 } }
@@ -110,6 +175,7 @@ The files stay in the ENT storage. **The calling module must check that the user
 }
 ```
 
+- `providerId` is optional; an unknown provider fails with `404` `nextcloud.provider.unknown`.
 - `path` is optional (Nextcloud root by default). A file whose name already exists is renamed `name (1).ext`.
 - Reply: `{ "status": "ok", "data": [{ "fileId", "name", "status": "ok" | "ko", "error"? }] }`, one entry per file.
 - Failures: `400` invalid message, `401` `nextcloud.session.missing` when the user has never connected to Nextcloud

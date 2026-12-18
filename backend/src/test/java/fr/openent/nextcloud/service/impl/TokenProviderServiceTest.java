@@ -1,5 +1,6 @@
 package fr.openent.nextcloud.service.impl;
 
+import fr.openent.nextcloud.config.NextcloudConfig;
 import fr.openent.nextcloud.model.UserNextcloud;
 import fr.openent.nextcloud.service.TokenProviderService;
 import io.vertx.core.Vertx;
@@ -23,7 +24,7 @@ public class TokenProviderServiceTest {
     @Before
     public void setUp() {
         vertx = Vertx.vertx();
-        this.tokenProviderService = new DefaultTokenProviderService(null, null);
+        this.tokenProviderService = new DefaultTokenProviderService(null);
         Sql.getInstance().init(vertx.eventBus(), "fr.openent.next");
     }
 
@@ -32,12 +33,11 @@ public class TokenProviderServiceTest {
         Async async = ctx.async();
         vertx.eventBus().consumer("fr.openent.next", message -> {
             JsonObject body = (JsonObject) message.body();
-            ctx.assertEquals(body.getString("statement"), "INSERT INTO nextcloud.user (user_id, username, password, last_modified)  VALUES" +
-                    " (?, ?, ?, now())  ON CONFLICT (user_id)  DO UPDATE SET username = ?, password = ?, last_modified = now()");
+            ctx.assertEquals(body.getString("statement"), "INSERT INTO nextcloud.user (user_id, provider_id, username, password, last_modified)  VALUES" +
+                    " (?, ?, ?, ?, now())  ON CONFLICT (user_id, provider_id)  DO UPDATE SET username = EXCLUDED.username, password = EXCLUDED.password, last_modified = now()");
             ctx.assertEquals(body.getJsonArray("values"), new JsonArray()
                     .add("userId")
-                    .add("loginName")
-                    .add("token")
+                    .add("nc-nuage")
                     .add("loginName")
                     .add("token"));
             async.complete();
@@ -47,6 +47,6 @@ public class TokenProviderServiceTest {
         tokenProvider.setUserId("userId");
         tokenProvider.setToken("token");
         tokenProvider.setUserName("loginName");
-        Whitebox.invokeMethod(this.tokenProviderService, "persistToken", tokenProvider);
+        Whitebox.invokeMethod(this.tokenProviderService, "persistToken", new NextcloudConfig("nc-nuage", new JsonObject()), tokenProvider);
     }
 }

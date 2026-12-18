@@ -4,7 +4,8 @@ import fr.openent.nextcloud.core.constants.WorkflowRight;
 
 public enum WorkflowActions {
     ACCESS(WorkflowRight.VIEW),
-    ADMIN_DESKTOP(WorkflowRight.ADMIN_DESKTOP);
+    ADMIN_DESKTOP(WorkflowRight.ADMIN_DESKTOP),
+    NUAGE(WorkflowRight.NUAGE);
 
     private final String actionName;
 

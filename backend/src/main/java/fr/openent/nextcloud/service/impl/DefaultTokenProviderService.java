@@ -21,41 +21,38 @@ import io.vertx.ext.web.codec.BodyCodec;
 import org.entcore.common.sql.Sql;
 import org.entcore.common.sql.SqlResult;
 
-import java.util.Map;
 
 public class DefaultTokenProviderService implements TokenProviderService {
     private final Logger log = LoggerFactory.getLogger(DefaultTokenProviderService.class);
     private final WebClient client;
-    private final Map<String, NextcloudConfig> nextcloudConfigMapByHost;
 
     private static final String TOKEN_ENDPOINT = "/core";
 
-    public DefaultTokenProviderService(WebClient webclient, Map<String, NextcloudConfig> nextcloudConfigMapByHost) {
+    public DefaultTokenProviderService(WebClient webclient) {
         this.client = webclient;
-        this.nextcloudConfigMapByHost = nextcloudConfigMapByHost;
     }
 
     @Override
-    public Future<JsonObject> provideNextcloudSession(final String host, UserNextcloud.RequestBody userBody) {
+    public Future<JsonObject> provideNextcloudSession(final NextcloudConfig config, UserNextcloud.RequestBody userBody) {
         Promise<JsonObject> promise = Promise.promise();
-        final NextcloudConfig config = nextcloudConfigMapByHost.get(host);
         this.client.getAbs(config.host() + config.ocsEndpoint() + TOKEN_ENDPOINT + "/getapppassword")
                 .basicAuthentication(userBody.userId(), userBody.password())
                 .putHeader(Field.OCS_API_REQUEST, String.valueOf(true))
                 .as(BodyCodec.jsonObject())
                 .addQueryParam(Field.FORMAT, Field.JSON)
-                .send(responseAsync -> onProvideNextcloudSessionHandler(userBody, responseAsync, promise));
+                .send(responseAsync -> onProvideNextcloudSessionHandler(config, userBody, responseAsync, promise));
         return promise.future();
     }
 
     /**
      * persist its user session plus It's token to database
      *
+     * @param   config          Nextcloud provider
      * @param   userBody        User Body request {@link UserNextcloud.RequestBody}
      * @param   responseAsync   Response OCS given after creating nextcloud user session
      * @param   promise         Promise to complete
      */
-    private void onProvideNextcloudSessionHandler(UserNextcloud.RequestBody userBody, AsyncResult<HttpResponse<JsonObject>> responseAsync,
+    private void onProvideNextcloudSessionHandler(NextcloudConfig config, UserNextcloud.RequestBody userBody, AsyncResult<HttpResponse<JsonObject>> responseAsync,
                                                   Promise<JsonObject> promise) {
         if (responseAsync.failed()) {
             String messageToFormat = "[Nextcloud@%s::provideNextcloudSession] An error has occurred during fetching endpoint : %s";
@@ -71,7 +68,7 @@ public class DefaultTokenProviderService implements TokenProviderService {
                         .setUserId(userBody.userId())
                         .setUserName(userBody.displayName())
                         .setToken(ocsResponse.data().getString(Field.APPPASSWORD, ""));
-                this.persistToken(tokenProvider)
+                this.persistToken(config, tokenProvider)
                         .onSuccess(promise::complete)
                         .onFailure(promise::fail);
             }
@@ -81,20 +78,20 @@ public class DefaultTokenProviderService implements TokenProviderService {
     /**
      * persist its user session plus It's token to database
      *
+     * @param   config          Nextcloud provider
      * @param   tokenProvider   Token provider with OCS response received {@link UserNextcloud.TokenProvider}
      * @return  Future JsonObject SQL reply
      */
-    private Future<JsonObject> persistToken(UserNextcloud.TokenProvider tokenProvider) {
+    private Future<JsonObject> persistToken(NextcloudConfig config, UserNextcloud.TokenProvider tokenProvider) {
         Promise<JsonObject> promise = Promise.promise();
-        String query = "INSERT INTO " + Nextcloud.DB_SCHEMA + ".user (user_id, username, password, last_modified) " +
-                " VALUES (?, ?, ?, now()) " +
-                " ON CONFLICT (user_id) " +
-                " DO UPDATE SET username = ?, password = ?, last_modified = now()";
+        String query = "INSERT INTO " + Nextcloud.DB_SCHEMA + ".user (user_id, provider_id, username, password, last_modified) " +
+                " VALUES (?, ?, ?, ?, now()) " +
+                " ON CONFLICT (user_id, provider_id) " +
+                " DO UPDATE SET username = EXCLUDED.username, password = EXCLUDED.password, last_modified = now()";
 
         JsonArray param = new JsonArray()
                 .add(tokenProvider.userId())
-                .add(tokenProvider.userName())
-                .add(tokenProvider.token())
+                .add(config.id())
                 .add(tokenProvider.userName())
                 .add(tokenProvider.token());
 

@@ -106,6 +106,19 @@ public class Field {
     // OAuth2 config
     public static final String OAUTH_CLIENT = "oauth-client";
     public static final String HOST = "host";
+    public static final String LABEL = "label";
+    public static final String DEFAULT = "default";
+    public static final String RIGHT = "right";
+    public static final String PROVIDERS = "providers";
+    public static final String NEXTCLOUD_PROVIDERS = "nextcloud-providers";
+    public static final String PROVIDER = "provider";
+    public static final String PROVIDER_ID = "provider_id";
+    public static final String PROVIDERID_CAMEL = "providerId";
+    public static final String TYPE = "type";
+    public static final String OAUTH_USER_ID = "oauth_user_id";
+    public static final String CAMEL_IS_DEFAULT = "isDefault";
+    public static final String CAMEL_SUPPORTS_PASSWORD = "supportsPassword";
+    public static final String CAMEL_SUPPORTS_OAUTH = "supportsOAuth";
     public static final String KEBAB_CLIENT_ID = "client-id";
     public static final String KEBAB_CLIENT_SECRET = "client-secret";
     public static final String KEBAB_OAUTH_REDIRECT_URI = "oauth-redirect-uri";
